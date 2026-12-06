@@ -1,0 +1,6 @@
+Flask>=3.0,<4
+requests>=2.31,<3
+supabase>=2.4,<3
+gunicorn>=22,<24
+feedparser>=6.0,<7
+ddgs>=9,<10
