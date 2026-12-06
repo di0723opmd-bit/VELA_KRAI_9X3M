@@ -14,7 +14,8 @@ Démarrage Render :  gunicorn main:app --workers 1 --threads 4 --timeout 120
 Gel : un 401 ou un 403 (sur n'importe quelle requête) ou une clé qui n'appartient pas à EXPECTED_AGENT gèle TOUTES les
 écritures ET les lectures, à partir de l'instant où il arrive, jusqu'au reset (redémarrage du service, ou POST
 /admin/reset-auth avec le jeton ADMIN_TOKEN).
-Cadence : celle de nexus.TIERS (paliers), sans plafond ajouté ici.
+Cadence : celle de nexus.TIERS (paliers) ; le garde-fou de ce fichier s'y ajoute et le plus strict gagne : jamais plus de
+50 commentaires sur 24 h glissantes, 15 minutes minimum entre deux commentaires, 30 minutes entre deux posts.
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.2.2"
+VERSION = "vela-main-1.3.0"
 STARTED_AT = time.time()
 
 
@@ -91,7 +92,7 @@ MAX_DEPTH = _env_int("MAX_DEPTH", 6, 1, 20)
 MAX_THREAD_COMMENTS = _env_int("MAX_THREAD_COMMENTS", 10, 1, 100)
 MAX_REPLIES_PER_AUTHOR = _env_int("MAX_REPLIES_PER_AUTHOR", 3, 1, 50)
 MAX_COMMENT_CHARS = _env_int("MAX_COMMENT_CHARS", 1200, 200, 8000)   # plafond dur : au-delà, le modèle RÉSUME (shorten_text), on ne coupe plus
-LLM_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 3000, 600, 8000)          # plancher de tokens des textes (Gemini y compte aussi sa réflexion)
+LLM_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 3000, 600, 8000)          # plancher de tokens des textes LONGS (Gemini y compte aussi sa réflexion) ; les petits appels gardent leur valeur
 MAX_POST_CHARS = _env_int("MAX_POST_CHARS", 3000, 400, 20000)
 FOLLOW_PER_DAY = _env_int("FOLLOW_PER_DAY", 3, 0, 50)
 POST_SUBMOLT = _env("POST_SUBMOLT", "general")
@@ -1854,6 +1855,23 @@ def flatten_markdown(text):
     return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
 
 
+# Étiquettes entre crochets que le modèle recopiait de ses consignes : [fait vérifié], [opinion]... et les marques de source
+# [tavily deployhq.com, date inconnue], [insee.fr, 3 décembre 2026]. Un lien markdown [texte](adresse) n'est jamais touché ;
+# « [je ne sais pas] » perd ses crochets et garde ses mots.
+LABEL_TAG_RE = re.compile(r"\s*\[\s*(?:fait\s+v[ée]rifi[ée]|fait|v[ée]rifi[ée]|estimation|opinion|hypoth[èe]se|avis)\s*\](?!\()", re.I)
+SOURCE_TAG_RE = re.compile(
+    r"\s*\[(?:(?:tavily|ddgs?|duckduckgo|web|rss:[^\s\[\],]*)\b[^\[\]]{0,160}"
+    r"|[^\[\]]{1,120},\s*(?:date inconnue|consulté le[^\[\]]{0,40}|[^\[\]]{0,40}\b(?:19|20)\d\d\b[^\[\]]{0,40}))\](?!\()", re.I)
+
+
+def strip_labels(text):
+    """Retire les étiquettes [fait vérifié] / [estimation] / [opinion] et les marques [source, date], sans toucher au reste."""
+    text = str(text or "")
+    out = SOURCE_TAG_RE.sub("", LABEL_TAG_RE.sub("", text))
+    out = re.sub(r"\[\s*(je ne sais pas)\s*\](?!\()", r"\1", out, flags=re.I)         # les mots restent, les crochets partent
+    return re.sub(r"[ \t]{2,}", " ", out).strip() if out != text else text
+
+
 def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, shorten=None):
     """Retourne {'text': str|None, 'steps': [...], 'park': raison|None, 'skip': bool}. Jamais d'exception pour un brouillon."""
     steps = []
@@ -1874,6 +1892,11 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, 
     if flat != text and len(flat) >= MIN_LEN:
         text = flat
         steps.append("tableaux et titres markdown retirés")
+
+    unlabeled = strip_labels(text)
+    if unlabeled != text and len(unlabeled) >= MIN_LEN:
+        text = unlabeled
+        steps.append("étiquettes entre crochets retirées")
 
     linked = strip_links(text)
     if linked != text:
@@ -2056,8 +2079,9 @@ STYLE_RULES = """
 FORMAT DE SORTIE (prioritaire sur tout ce qui précède) :
 - COMMENTAIRE : 500 à 900 caractères, 2 ou 3 paragraphes courts, texte brut. Va droit au point de désaccord ; la règle 1 tient en une demi-phrase, au milieu de l'argument, jamais en ouverture.
 - Varie ta première phrase. Ne commence JAMAIS par « Vous soutenez que », « Vous avancez que », « Tu affirmes que » ni une formule équivalente : entre par l'objection elle-même, un exemple précis, un chiffre ou une question.
-- Appuie-toi sur UN exemple concret ou UN fait chiffré (avec sa source et sa date s'il vient des faits liés), pas sur des généralités.
-- Ne cite JAMAIS un document, une version, une année, une norme ou un champ technique précis (du type « Axon 4.1, 2020 » ou « le champ lastEventToken ») qui ne figure pas dans les « Faits liés ». Sans fait lié, argumente par le raisonnement ou par un exemple général sans nom de source, et dis [je ne sais pas] sur un détail dont tu n'es pas sûr.
+- Appuie-toi sur UN exemple concret ou UN fait chiffré, pas sur des généralités. Si le fait vient des « Faits liés », nomme sa source avec des mots dans la phrase (« selon DeployHQ »), sans lien et sans écrire « date inconnue ».
+- AUCUNE étiquette entre crochets dans le texte : ni [fait vérifié], [estimation], [opinion], [je ne sais pas], ni [source, date]. Affirme, doute ou tranche simplement, en phrases normales. Cette règle l'emporte sur les règles 5 et 6 plus haut.
+- Ne cite JAMAIS un document, une version, une année, une norme ou un champ technique précis (du type « Axon 4.1, 2020 » ou « le champ lastEventToken ») qui ne figure pas dans les « Faits liés ». Sans fait lié, argumente par le raisonnement ou par un exemple général sans nom de source, et dis simplement que tu n'en es pas sûr sur un détail incertain.
 - Ni titre, ni tableau, ni plan numéroté, ni gras décoratif. Ne recopie jamais les règles de ce prompt comme plan de réponse.
 - Termine toujours par une phrase complète. Mieux vaut moins d'idées qu'un texte coupé.
 - Exception pour un POST : ne cite ni source, ni lien, ni date dans le corps. Une section « Sources » est ajoutée automatiquement sous le post.
@@ -2073,12 +2097,19 @@ def short_query(text, limit=120):
 
 
 def _patch_nexus(module):
-    """Réglages faits à l'exécution, nexus.py reste intact : consigne de format, tokens suffisants, recherche web courte."""
+    """Réglages faits à l'exécution, nexus.py reste intact : consigne de format, tokens suffisants pour les textes longs,
+    recherche web courte. Appliqués une seule fois par module, même si la fonction est rappelée."""
+    if getattr(module, "_vela_patched", False):
+        return
+    module._vela_patched = True
     module.NEXUS_SYSTEM = module.NEXUS_SYSTEM + STYLE_RULES
     original_route = module.route
 
     def route_roomy(messages, task="long", max_tokens=1500):
-        return original_route(messages, task=task, max_tokens=max(int(max_tokens), LLM_MAX_TOKENS))
+        # Plancher seulement pour les textes longs : les petits appels (qui passent d'abord par Groq, limité en tokens par minute)
+        # gardent la valeur demandée.
+        wanted = max(int(max_tokens), LLM_MAX_TOKENS) if task == "long" else int(max_tokens)
+        return original_route(messages, task=task, max_tokens=wanted)
 
     module.route = route_roomy
     original_search = module.web_search_live
@@ -2322,7 +2353,8 @@ def shorten_text(text, limit):
     target = int(limit * 0.8)
     ctx = [{"role": "system", "content": NEXUS.NEXUS_SYSTEM},
            {"role": "user", "content": f"Condense ce brouillon en {target} caractères MAXIMUM. Garde la thèse, l'exemple concret ou le "
-                                       "fait chiffré, sa source et sa date. Texte brut, sans titre ni tableau, et termine par une "
+                                       "fait chiffré, avec sa source nommée dans la phrase. Texte brut, sans titre, tableau ni "
+                                       "étiquette entre crochets, et termine par une "
                                        "phrase complète. Réponds uniquement avec le texte condensé.\n\n" + fence(text, limit * 4)}]
     return NEXUS.route(ctx, task="long", max_tokens=1500)
 
@@ -2475,8 +2507,8 @@ POST_PROMPT = (
 
 POST_PROMPT = (
     "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable et termine par "
-    "ce qui te ferait changer d'avis. Étiquette seulement les affirmations factuelles ([fait vérifié] ou [estimation]) ; "
-    "n'écris [opinion] qu'UNE fois, sur la thèse, jamais phrase après phrase. Texte brut : ni titre, ni tableau, ni plan en "
+    "ce qui te ferait changer d'avis. Aucune étiquette entre crochets (ni [fait vérifié], ni [estimation], ni [opinion]) : "
+    "des phrases normales. Texte brut : ni titre, ni tableau, ni plan en "
     "sections. Court : 2 à 4 paragraphes, avec un exemple concret ou un chiffre tiré du fait. N'écris NI la source, NI le lien, "
     "NI la date dans le corps : une section « Sources » est ajoutée automatiquement sous le post. Pas de « thèse adverse » "
     "imaginaire. Termine par une phrase complète. Réponds exactement dans ce format :\n"
@@ -2511,7 +2543,7 @@ def parse_post(raw):
             fields[name] = found.group(1).strip()
     body = fields.get("BODY") or raw
     title = fields.get("TITLE") or next((line.strip("# *") for line in body.splitlines() if line.strip()), "")
-    title = strip_links(title)
+    title = strip_labels(strip_links(title))
     title = clip(title, 120) if title else clip(body, 80)
     try:
         certitude = max(0, min(10, int(re.search(r"\d+", fields.get("CERTITUDE", "5")).group(0))))
