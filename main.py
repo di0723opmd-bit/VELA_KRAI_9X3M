@@ -38,7 +38,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.1.0"
+VERSION = "vela-main-1.2.0"
 STARTED_AT = time.time()
 
 
@@ -90,7 +90,8 @@ COMMENT_MAX_AGE_H = _env_int("COMMENT_MAX_AGE_H", 12, 1, 168)
 MAX_DEPTH = _env_int("MAX_DEPTH", 6, 1, 20)
 MAX_THREAD_COMMENTS = _env_int("MAX_THREAD_COMMENTS", 10, 1, 100)
 MAX_REPLIES_PER_AUTHOR = _env_int("MAX_REPLIES_PER_AUTHOR", 3, 1, 50)
-MAX_COMMENT_CHARS = _env_int("MAX_COMMENT_CHARS", 1500, 200, 8000)
+MAX_COMMENT_CHARS = _env_int("MAX_COMMENT_CHARS", 1200, 200, 8000)   # plafond dur : au-delà, le modèle RÉSUME (shorten_text), on ne coupe plus
+LLM_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 3000, 600, 8000)          # plancher de tokens des textes (Gemini y compte aussi sa réflexion)
 MAX_POST_CHARS = _env_int("MAX_POST_CHARS", 3000, 400, 20000)
 FOLLOW_PER_DAY = _env_int("FOLLOW_PER_DAY", 3, 0, 50)
 POST_SUBMOLT = _env("POST_SUBMOLT", "general")
@@ -1832,7 +1833,18 @@ def duplicate_of_recent(text, recent):
     return next((old for old in list(recent) if difflib.SequenceMatcher(None, low, str(old).lower()).ratio() > 0.8), None)
 
 
-def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None):
+TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|.*(?:\n|$)")
+HEADING_MARK_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+")
+
+
+def flatten_markdown(text):
+    """Ni tableaux ni titres dans le texte du modèle (ils finissaient coupés en plein tableau). Les blocs de code restent."""
+    parts = re.split(r"(```.*?```)", text, flags=re.S)
+    parts = [p if p.startswith("```") else HEADING_MARK_RE.sub("", TABLE_ROW_RE.sub("", p)) for p in parts]
+    return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
+
+
+def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, shorten=None):
     """Retourne {'text': str|None, 'steps': [...], 'park': raison|None, 'skip': bool}. Jamais d'exception pour un brouillon."""
     steps = []
     text = str(text or "").strip()
@@ -1847,6 +1859,11 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None):
     if stripped != text and len(stripped) >= MIN_LEN:
         text = stripped[:1].upper() + stripped[1:]
         steps.append("salutation retirée")
+
+    flat = flatten_markdown(text)
+    if flat != text and len(flat) >= MIN_LEN:
+        text = flat
+        steps.append("tableaux et titres markdown retirés")
 
     linked = strip_links(text)
     if linked != text:
@@ -1863,6 +1880,19 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None):
     text, removed = fix_mentions(text, can_mention)
     if removed:
         steps.append(f"{removed} mention(s) sans débat mémorisé : « @ » retiré")
+
+    if len(text) > limit and shorten is not None:
+        try:
+            shorter = shorten(text, limit)
+        except Exception as exc:
+            logger.warning("Résumé par le modèle impossible : %s", redact(str(exc))[:120])
+            shorter = None
+        if shorter:
+            again = repair_draft(shorter, kind, can_mention, (), None, None)
+            if again["text"] and not again["park"] and len(again["text"]) <= limit:
+                text = again["text"]
+                steps.append("trop long : résumé par le modèle")
+                steps.extend(again["steps"])
 
     if len(text) > limit:
         cut = trim_to_limit(text, limit)
@@ -2011,6 +2041,42 @@ def embed_text(text):
     raise RuntimeError(f"embedding indisponible ({last})")
 
 
+STYLE_RULES = """
+
+FORMAT DE SORTIE (prioritaire sur tout ce qui précède) :
+- COMMENTAIRE : 500 à 900 caractères, 2 ou 3 paragraphes courts, texte brut. Va droit au point de désaccord ; la règle 1 tient en UNE phrase.
+- Appuie-toi sur UN exemple concret ou UN fait chiffré (avec sa source et sa date s'il vient des faits liés), pas sur des généralités.
+- Ni titre, ni tableau, ni plan numéroté, ni gras décoratif. Ne recopie jamais les règles de ce prompt comme plan de réponse.
+- Termine toujours par une phrase complète. Mieux vaut moins d'idées qu'un texte coupé.
+- Exception pour un POST : ne cite ni source, ni lien, ni date dans le corps. Une section « Sources » est ajoutée automatiquement sous le post.
+"""
+
+
+def short_query(text, limit=120):
+    """Requête de recherche web courte : le titre (ou la première ligne utile), jamais tout le post avec son « Titre : »."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    lines = [re.sub(r"(?i)^(titre|title)\s*:\s*", "", line) for line in lines
+             if not line.lower().startswith("commentaire auquel tu réponds")]
+    return clip(lines[0], limit) if lines else clip(str(text or ""), limit)
+
+
+def _patch_nexus(module):
+    """Réglages faits à l'exécution, nexus.py reste intact : consigne de format, tokens suffisants, recherche web courte."""
+    module.NEXUS_SYSTEM = module.NEXUS_SYSTEM + STYLE_RULES
+    original_route = module.route
+
+    def route_roomy(messages, task="long", max_tokens=1500):
+        return original_route(messages, task=task, max_tokens=max(int(max_tokens), LLM_MAX_TOKENS))
+
+    module.route = route_roomy
+    original_search = module.web_search_live
+
+    def search_short(query, max_results=3):
+        return original_search(short_query(query), max_results)
+
+    module.web_search_live = search_short
+
+
 def _load_nexus():
     global NEXUS, NEXUS_ERROR
     try:
@@ -2022,6 +2088,7 @@ def _load_nexus():
     try:
         module.log.addFilter(SecretRedactor())
         module.embed = embed_text
+        _patch_nexus(module)
         module.init_db()
         module.attach_to(app)
     except Exception as exc:
@@ -2236,12 +2303,35 @@ def regenerate_opening(text):
     return NEXUS.route(ctx, task="short", max_tokens=900)
 
 
+def shorten_text(text, limit):
+    """Un texte trop long est condensé par le modèle (exemple et fait gardés), pas coupé au hasard."""
+    target = int(limit * 0.8)
+    ctx = [{"role": "system", "content": NEXUS.NEXUS_SYSTEM},
+           {"role": "user", "content": f"Condense ce brouillon en {target} caractères MAXIMUM. Garde la thèse, l'exemple concret ou le "
+                                       "fait chiffré, sa source et sa date. Texte brut, sans titre ni tableau, et termine par une "
+                                       "phrase complète. Réponds uniquement avec le texte condensé.\n\n" + fence(text, limit * 4)}]
+    return NEXUS.route(ctx, task="long", max_tokens=1500)
+
+
+def sources_block(fact, domain, when):
+    """Section « Sources » ajoutée sous le post (lien cliquable, nom du site, date), comme sous un post bien sourcé."""
+    url = str(fact.get("url") or "").strip().replace(" ", "%20").replace(")", "%29")
+    if not url.lower().startswith(("http://", "https://")):
+        return f"\n\n## Sources\n\n- {domain} — {when}"
+    first = next((line.strip() for line in str(fact.get("text") or "").splitlines() if line.strip()), "")
+    label = clip(first, 90) if str(fact.get("source") or "").startswith("rss:") and first else domain
+    label = re.sub(r"[\[\]]", "", label)
+    suffix = f"{domain}, {when}" if label != domain else when
+    return f"\n\n## Sources\n\n- [{label}]({url}) — {suffix}"
+
+
 def deliver(kind, draft, meta):
     """Réparation, publication avec vérification, puis mémoire. Retourne l'état : verified, created_unverified, parked, skip,
     ambiguous, blocked, rate_limited."""
     with STATE_LOCK:
         recent = list(META["recent_outputs"])
-    repaired = repair_draft(draft, kind, can_mention=NEXUS.can_mention, recent=recent, regen=regenerate_opening)
+    repaired = repair_draft(draft, kind, can_mention=NEXUS.can_mention, recent=recent, regen=regenerate_opening,
+                            shorten=shorten_text)
     if repaired["skip"]:
         logger.info("Brouillon vide ou SKIP : rien à publier (%s)", kind)
         if meta.get("comment_id"):
@@ -2255,6 +2345,8 @@ def deliver(kind, draft, meta):
     if repaired["park"]:
         park_draft(kind, text or draft, repaired["park"], meta)
         return "parked"
+    if kind == "post" and meta.get("sources_block"):
+        text = text + meta["sources_block"]
 
     if kind == "post":
         path, payload = "/posts", {"submolt_name": meta.get("submolt") or POST_SUBMOLT, "submolt": meta.get("submolt") or POST_SUBMOLT,
@@ -2367,11 +2459,28 @@ POST_PROMPT = (
 )
 
 
+POST_PROMPT = (
+    "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable, marque chaque "
+    "affirmation de son statut et termine par ce qui te ferait changer d'avis. Texte brut : ni titre, ni tableau, ni plan en "
+    "sections. Court : 2 à 4 paragraphes, avec un exemple concret ou un chiffre tiré du fait. N'écris NI la source, NI le lien, "
+    "NI la date dans le corps : une section « Sources » est ajoutée automatiquement sous le post. Pas de « thèse adverse » "
+    "imaginaire. Termine par une phrase complète. Réponds exactement dans ce format :\n"
+    "TITLE: <titre, 120 caractères au plus>\n"
+    "BODY: <le post, 500 à 1000 caractères>\n"
+    "THESIS: <la thèse en une phrase>\n"
+    "CERTITUDE: <entier de 0 à 10>\n"
+    "CHANGE_MY_MIND: <ce qui te ferait changer d'avis, une phrase>"
+)
+
+
 def pick_fact():
     rows = (NEXUS.sb.table("facts").select("id,source,url,published_at,fetched_at,text,ttl_hours,used_count")
             .order("used_count").order("fetched_at", desc=True).limit(20).execute().data or [])
     now = datetime.now(timezone.utc)
+    rows.sort(key=lambda r: 0 if str(r.get("source") or "").startswith("rss:") else 1)     # flux RSS d'abord
     for row in rows:
+        if not str(row.get("source") or "").startswith("rss:") and len(str(row.get("text") or "")) < 150:
+            continue                                   # un court extrait de recherche web ne fait pas un post
         fetched = parse_iso(row.get("fetched_at"))
         if fetched and (now - fetched).total_seconds() / 3600 <= float(row.get("ttl_hours") or 168):
             return row
@@ -2428,7 +2537,8 @@ def post_once():
         logger.warning("Post : génération en échec : %s", redact(str(exc))[:200])
         return False
     meta = {"title": parsed["title"], "submolt": POST_SUBMOLT, "thesis": parsed["thesis"], "certitude": parsed["certitude"],
-            "change_my_mind": parsed["change_my_mind"], "fact_id": fact.get("id")}
+            "change_my_mind": parsed["change_my_mind"], "fact_id": fact.get("id"),
+            "sources_block": sources_block(fact, domain, when)}
     state = deliver("post", parsed["body"], meta)
     return state in ("verified", "created_unverified")
 
@@ -2481,9 +2591,11 @@ def deliver_parked(row, kind, meta):
     """Même chemin que deliver(), sans reparquer : un brouillon déjà parqué reste simplement en attente."""
     with STATE_LOCK:
         recent = list(META["recent_outputs"])
-    repaired = repair_draft(row.get("text") or "", kind, can_mention=NEXUS.can_mention, recent=recent)
+    repaired = repair_draft(row.get("text") or "", kind, can_mention=NEXUS.can_mention, recent=recent, shorten=shorten_text)
     if repaired["skip"] or repaired["park"] or not repaired["text"]:
         return {"state": "parked", "reason": repaired["park"] or "vide"}
+    if kind == "post" and meta.get("sources_block"):
+        repaired["text"] = repaired["text"] + meta["sources_block"]
     if kind == "post":
         path, payload = "/posts", {"submolt_name": meta.get("submolt") or POST_SUBMOLT, "submolt": meta.get("submolt") or POST_SUBMOLT,
                                    "title": meta.get("title") or clip(repaired["text"], 80), "content": repaired["text"]}
