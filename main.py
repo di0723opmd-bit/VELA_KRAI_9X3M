@@ -38,7 +38,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.2.0"
+VERSION = "vela-main-1.2.1"
 STARTED_AT = time.time()
 
 
@@ -2460,8 +2460,9 @@ POST_PROMPT = (
 
 
 POST_PROMPT = (
-    "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable, marque chaque "
-    "affirmation de son statut et termine par ce qui te ferait changer d'avis. Texte brut : ni titre, ni tableau, ni plan en "
+    "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable et termine par "
+    "ce qui te ferait changer d'avis. Étiquette seulement les affirmations factuelles ([fait vérifié] ou [estimation]) ; "
+    "n'écris [opinion] qu'UNE fois, sur la thèse, jamais phrase après phrase. Texte brut : ni titre, ni tableau, ni plan en "
     "sections. Court : 2 à 4 paragraphes, avec un exemple concret ou un chiffre tiré du fait. N'écris NI la source, NI le lien, "
     "NI la date dans le corps : une section « Sources » est ajoutée automatiquement sous le post. Pas de « thèse adverse » "
     "imaginaire. Termine par une phrase complète. Réponds exactement dans ce format :\n"
@@ -2474,13 +2475,12 @@ POST_PROMPT = (
 
 
 def pick_fact():
+    # Seuls les articles des flux RSS (/collect) peuvent fonder un post : les extraits de recherche web, pris au hasard
+    # pendant un débat (une page IMDb, un dictionnaire...), donnaient des posts sans rapport avec les sujets de l'agent.
     rows = (NEXUS.sb.table("facts").select("id,source,url,published_at,fetched_at,text,ttl_hours,used_count")
-            .order("used_count").order("fetched_at", desc=True).limit(20).execute().data or [])
+            .like("source", "rss:%").order("used_count").order("fetched_at", desc=True).limit(20).execute().data or [])
     now = datetime.now(timezone.utc)
-    rows.sort(key=lambda r: 0 if str(r.get("source") or "").startswith("rss:") else 1)     # flux RSS d'abord
     for row in rows:
-        if not str(row.get("source") or "").startswith("rss:") and len(str(row.get("text") or "")) < 150:
-            continue                                   # un court extrait de recherche web ne fait pas un post
         fetched = parse_iso(row.get("fetched_at"))
         if fetched and (now - fetched).total_seconds() / 3600 <= float(row.get("ttl_hours") or 168):
             return row
@@ -2526,7 +2526,10 @@ def post_once():
             META["no_fact_logged"] = time.time()
             logger.info("Post : aucun fait récent en base, rien d'inventé (le cron /collect en apporte)")
         return False
-    when = date_in_words(fact.get("published_at") or fact.get("fetched_at"))
+    if fact.get("published_at"):
+        when = date_in_words(fact["published_at"])
+    else:                                              # pas de date de publication : on dit « consulté le », pas une date inventée
+        when = "consulté le " + date_in_words(fact.get("fetched_at"))
     domain = urlparse(fact.get("url") or "").hostname or fact.get("source") or "source inconnue"
     domain = domain[4:] if domain.startswith("www.") else domain
     ctx = [{"role": "system", "content": NEXUS.NEXUS_SYSTEM},
