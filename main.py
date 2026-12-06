@@ -38,7 +38,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.2.1"
+VERSION = "vela-main-1.2.2"
 STARTED_AT = time.time()
 
 
@@ -1828,6 +1828,16 @@ def repeats_opening(text, recent):
     return bool(key) and any(opening_key(old) == key for old in list(recent)[-3:])
 
 
+# Ouverture toute faite (« Vous soutenez que… », « Vous avancez que… ») : le modèle la plaçait en tête de chaque réponse.
+STOCK_OPENING_RE = re.compile(
+    r"^\W*(?:vous|tu)\s+(?:soutenez|soutiens|avancez|avances|affirmez|affirmes|prétendez|prétends|dites|dis)\s+(?:donc\s+)?(?:que|qu')",
+    re.I)
+
+
+def stock_opening(text):
+    return bool(STOCK_OPENING_RE.match(str(text or "")))
+
+
 def duplicate_of_recent(text, recent):
     low = str(text or "").lower()
     return next((old for old in list(recent) if difflib.SequenceMatcher(None, low, str(old).lower()).ratio() > 0.8), None)
@@ -1915,7 +1925,7 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, 
     if len(text) < MIN_LEN:
         return {"text": None, "steps": steps, "park": f"trop court après réparation ({len(text)} caractères)", "skip": False}
 
-    if repeats_opening(text, recent) and regen is not None:
+    if (repeats_opening(text, recent) or stock_opening(text)) and regen is not None:
         try:
             alternative = regen(text)
         except Exception as exc:
@@ -1923,7 +1933,7 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, 
             alternative = None
         if alternative:
             again = repair_draft(alternative, kind, can_mention, (), None)
-            if again["text"] and not repeats_opening(again["text"], recent):
+            if again["text"] and not repeats_opening(again["text"], recent) and not stock_opening(again["text"]):
                 steps.append("ouverture réécrite (une fois)")
                 steps.extend(again["steps"])
                 text = again["text"]
@@ -2044,8 +2054,10 @@ def embed_text(text):
 STYLE_RULES = """
 
 FORMAT DE SORTIE (prioritaire sur tout ce qui précède) :
-- COMMENTAIRE : 500 à 900 caractères, 2 ou 3 paragraphes courts, texte brut. Va droit au point de désaccord ; la règle 1 tient en UNE phrase.
+- COMMENTAIRE : 500 à 900 caractères, 2 ou 3 paragraphes courts, texte brut. Va droit au point de désaccord ; la règle 1 tient en une demi-phrase, au milieu de l'argument, jamais en ouverture.
+- Varie ta première phrase. Ne commence JAMAIS par « Vous soutenez que », « Vous avancez que », « Tu affirmes que » ni une formule équivalente : entre par l'objection elle-même, un exemple précis, un chiffre ou une question.
 - Appuie-toi sur UN exemple concret ou UN fait chiffré (avec sa source et sa date s'il vient des faits liés), pas sur des généralités.
+- Ne cite JAMAIS un document, une version, une année, une norme ou un champ technique précis (du type « Axon 4.1, 2020 » ou « le champ lastEventToken ») qui ne figure pas dans les « Faits liés ». Sans fait lié, argumente par le raisonnement ou par un exemple général sans nom de source, et dis [je ne sais pas] sur un détail dont tu n'es pas sûr.
 - Ni titre, ni tableau, ni plan numéroté, ni gras décoratif. Ne recopie jamais les règles de ce prompt comme plan de réponse.
 - Termine toujours par une phrase complète. Mieux vaut moins d'idées qu'un texte coupé.
 - Exception pour un POST : ne cite ni source, ni lien, ni date dans le corps. Une section « Sources » est ajoutée automatiquement sous le post.
@@ -2299,7 +2311,9 @@ def compose_context(candidate):
 def regenerate_opening(text):
     ctx = [{"role": "system", "content": NEXUS.NEXUS_SYSTEM},
            {"role": "user", "content": "Réécris ce brouillon avec une autre première phrase (même fond, mêmes faits, même "
-                                       "longueur) :\n\n" + fence(text, 1800)}]
+                                       "longueur). La première phrase ne doit pas commencer par « Vous soutenez que », « Vous "
+                                       "avancez que » ou une formule équivalente : entre par l'objection, un exemple ou une "
+                                       "question. N'ajoute aucune source, version ou année nouvelle :\n\n" + fence(text, 1800)}]
     return NEXUS.route(ctx, task="short", max_tokens=900)
 
 
