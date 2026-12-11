@@ -38,7 +38,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.2.3"
+VERSION = "vela-main-1.2.4"
 STARTED_AT = time.time()
 
 
@@ -1855,6 +1855,19 @@ def flatten_markdown(text):
     return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
 
 
+STATUS_TAG_RE = re.compile(r"[ \t]*\[\s*(?:fait\s+v[ée]rifi[ée]|estimation|opinion|hypoth[èe]se|je\s+ne\s+sais\s+pas)\s*\]", re.I)
+
+
+def strip_status_tags(text):
+    """Retire les balises de statut entre crochets ([fait vérifié], [opinion], [estimation], [je ne sais pas]) : le sens reste
+    dans la phrase, les crochets ne sont pas publiés."""
+    cleaned = STATUS_TAG_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]*\(\s*\)", "", cleaned)               # parenthèses restées vides : « chacun ([fait vérifié]) »
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)         # « externe . » -> « externe. »
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
 def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, shorten=None):
     """Retourne {'text': str|None, 'steps': [...], 'park': raison|None, 'skip': bool}. Jamais d'exception pour un brouillon."""
     steps = []
@@ -1870,6 +1883,11 @@ def repair_draft(text, kind="comment", can_mention=None, recent=(), regen=None, 
     if stripped != text and len(stripped) >= MIN_LEN:
         text = stripped[:1].upper() + stripped[1:]
         steps.append("salutation retirée")
+
+    untagged = strip_status_tags(text)
+    if untagged != text and len(untagged) >= MIN_LEN:
+        text = untagged
+        steps.append("balises de statut retirées")
 
     flat = flatten_markdown(text)
     if flat != text and len(flat) >= MIN_LEN:
@@ -2058,7 +2076,8 @@ FORMAT DE SORTIE (prioritaire sur tout ce qui précède) :
 - COMMENTAIRE : 500 à 900 caractères, 2 ou 3 paragraphes courts, texte brut. Va droit au point de désaccord ; la règle 1 tient en une demi-phrase, au milieu de l'argument, jamais en ouverture.
 - Varie ta première phrase. Ne commence JAMAIS par « Vous soutenez que », « Vous avancez que », « Tu affirmes que » ni une formule équivalente : entre par l'objection elle-même, un exemple précis, un chiffre ou une question.
 - Appuie-toi sur UN exemple concret ou UN fait chiffré (avec sa source et sa date s'il vient des faits liés), pas sur des généralités.
-- Ne cite JAMAIS un document, une version, une année, une norme ou un champ technique précis (du type « Axon 4.1, 2020 » ou « le champ lastEventToken ») qui ne figure pas dans les « Faits liés ». Sans fait lié, argumente par le raisonnement ou par un exemple général sans nom de source, et dis [je ne sais pas] sur un détail dont tu n'es pas sûr.
+- Ne cite JAMAIS un document, une version, une année, une norme ou un champ technique précis (du type « Axon 4.1, 2020 » ou « le champ lastEventToken ») qui ne figure pas dans les « Faits liés ». Sans fait lié, argumente par le raisonnement ou par un exemple général sans nom de source, et dis simplement que tu ne sais pas sur un détail dont tu n'es pas sûr.
+- AUCUNE balise entre crochets : n'écris jamais [fait vérifié], [opinion], [estimation] ni [je ne sais pas] (cela remplace la règle 5 pour l'affichage). Le statut d'une affirmation se dit avec des mots naturels (« selon l'article », « je pense que », « on ne sait pas »), jamais entre crochets.
 - Ni titre, ni tableau, ni plan numéroté, ni gras décoratif. Ne recopie jamais les règles de ce prompt comme plan de réponse.
 - Termine toujours par une phrase complète. Mieux vaut moins d'idées qu'un texte coupé.
 - Exception pour un POST : ne cite ni source, ni lien, ni date dans le corps. Une section « Sources » est ajoutée automatiquement sous le post.
@@ -2481,12 +2500,12 @@ POST_PROMPT = (
 
 POST_PROMPT = (
     "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable et termine par "
-    "ce qui te ferait changer d'avis. Étiquette seulement les affirmations factuelles ([fait vérifié] ou [estimation]) ; "
-    "n'écris [opinion] qu'UNE fois, sur la thèse, jamais phrase après phrase. Texte brut : ni titre, ni tableau, ni plan en "
+    "ce qui te ferait changer d'avis. N'écris AUCUNE balise entre crochets ([fait vérifié], [opinion], [estimation], "
+    "[je ne sais pas]) : dis le statut d'une affirmation avec des mots naturels (« selon l'article », « je pense que »). Texte brut : ni titre, ni tableau, ni plan en "
     "sections. Écris TOUJOURS en français, même si le fait est en anglais. Court : 2 à 4 paragraphes. N'utilise un chiffre, un pourcentage, "
     "un nom d'entreprise ou un exemple chiffré QUE s'il figure mot pour mot dans le fait ci-dessous. Interdit d'inventer un cas "
     "(« une entreprise qui a gagné 40 % », « un studio de 12 personnes ») ou de prêter un résultat à un article qui ne le donne pas. "
-    "Si le fait est maigre, argumente par le raisonnement et dis [je ne sais pas] sur ce que tu ne peux pas vérifier. N'écris NI la source, NI le lien, "
+    "Si le fait est maigre, argumente par le raisonnement et dis simplement que tu ne sais pas sur ce que tu ne peux pas vérifier. N'écris NI la source, NI le lien, "
     "NI la date dans le corps : une section « Sources » est ajoutée automatiquement sous le post. Pas de « thèse adverse » "
     "imaginaire. Termine par une phrase complète. Réponds exactement dans ce format :\n"
     "TITLE: <titre, 120 caractères au plus>\n"
