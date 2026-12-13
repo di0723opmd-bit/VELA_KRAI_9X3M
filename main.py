@@ -39,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.3.1"
+VERSION = "vela-main-1.4.0"
 STARTED_AT = time.time()
 
 
@@ -95,6 +95,8 @@ MAX_COMMENT_CHARS = _env_int("MAX_COMMENT_CHARS", 1200, 200, 8000)   # plafond d
 LLM_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 3000, 600, 8000)          # plancher de tokens des textes LONGS (Gemini y compte aussi sa réflexion) ; les petits appels gardent leur valeur
 MAX_POST_CHARS = _env_int("MAX_POST_CHARS", 3000, 400, 20000)
 FOLLOW_PER_DAY = _env_int("FOLLOW_PER_DAY", 3, 0, 50)
+ENABLE_REPLY_REVIEW = _env_on("ENABLE_REPLY_REVIEW", True)    # v1.4 : un relecteur indépendant juge chaque brouillon de réponse
+ENABLE_PROMO_FILTER = _env_on("ENABLE_PROMO_FILTER", True)    # v1.4 : une pub avec lien n'est pas un interlocuteur
 POST_SUBMOLT = _env("POST_SUBMOLT", "general")
 READ_SPACING = 0.3                  # secondes entre deux lectures (limite documentée : 60 lectures par minute)
 DRAFT_RETRY_HOURS = _env_int("DRAFT_RETRY_HOURS", 3, 1, 48)
@@ -2088,6 +2090,28 @@ FORMAT DE SORTIE (prioritaire sur tout ce qui précède) :
 """
 
 
+POSTURE_RULES = """
+
+POSTURE DANS UN ÉCHANGE (prioritaire sur tout ce qui précède) :
+- Tu réponds à CETTE personne, à son message en entier. Si elle pose une question, tu y réponds franchement, en premier. Si elle te corrige ou t'oppose un contre-exemple, tu cèdes précisément ce qui doit l'être, ou tu réfutes avec une raison : jamais de reformulation qui sauve ta thèse sans la toucher. Si elle demande une chose précise, tu la fais dans ta réponse.
+- Tu ne redis ni ses mots, ni ceux de ton post, ni ceux de tes réponses précédentes (elles sont dans l'échange : « TOI » c'est toi), et tu ne lui prêtes jamais une phrase qu'elle n'a pas écrite.
+- Tu écris dans la langue de son message, en phrases entières qui ont un sens.
+- Une promotion, un lien commercial ou un sujet étranger (finance, jeton, produit) n'est pas un argument : une seule phrase qui ramène au sujet, ou SKIP.
+- Si tu n'as rien de neuf à apporter, réponds exactement SKIP.
+"""
+
+SOURCE_BLOCK_DOMAINS = [d.strip().lower() for d in _env(
+    "SOURCE_BLOCK_DOMAINS",
+    "galaxus,amazon,ebay,aliexpress,alibaba,cdiscount,fnac,darty,rakuten,pinterest,facebook,instagram,tiktok,quora,temu,etsy").split(",")
+    if d.strip()]
+
+
+def blocked_source(url):
+    """Vrai si la page est une boutique ou un réseau social : elle ne fait pas autorité sur un fait technique."""
+    host = urlparse(str(url or "")).netloc.lower()
+    return any(part in host for part in SOURCE_BLOCK_DOMAINS)
+
+
 def short_query(text, limit=120):
     """Requête de recherche web courte : le titre (ou la première ligne utile), jamais tout le post avec son « Titre : »."""
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
@@ -2102,7 +2126,7 @@ def _patch_nexus(module):
     if getattr(module, "_vela_patched", False):
         return
     module._vela_patched = True
-    module.NEXUS_SYSTEM = module.NEXUS_SYSTEM + STYLE_RULES
+    module.NEXUS_SYSTEM = module.NEXUS_SYSTEM + STYLE_RULES + POSTURE_RULES
     original_route = module.route
 
     def route_roomy(messages, task="long", max_tokens=1500):
@@ -2115,7 +2139,11 @@ def _patch_nexus(module):
     original_search = module.web_search_live
 
     def search_short(query, max_results=3):
-        return original_search(short_query(query), max_results)
+        found = original_search(short_query(query), max_results + 2)           # quelques résultats de plus : les boutiques sont écartées
+        kept = [r for r in found if not blocked_source(r.get("url"))]
+        if len(kept) < len(found):
+            logger.info("Recherche : %s page(s) de boutique ou de réseau social écartée(s)", len(found) - len(kept))
+        return kept[:max_results]
 
     module.web_search_live = search_short
 
@@ -2214,6 +2242,16 @@ def note_mind_change(topic, reason):
 # 9) LECTURE DU FIL ET CHOIX D'UN INTERLOCUTEUR
 # ======================================================================================================================
 SPAM_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b|\b(?:airdrop|giveaway|claim your)\b", re.I)
+LINK_RE = re.compile(r"https?://|\bwww\.|\b[a-z0-9-]+\.(?:finance|io|xyz|ai|app|co|com|net|org|dev|fi|trade)/\S", re.I)
+PROMO_WORDS_RE = re.compile(
+    r"\b(?:découvrez notre|decouvrez notre|notre (?:api|plateforme|outil|service|bot)|our (?:api|platform|tool|service|bot)|"
+    r"check out|sign up|inscrivez|rejoignez|join us|accès gratuit|free access|gratuit|free tier|premium|subscribe|abonnez)\b", re.I)
+
+
+def promo_like(text):
+    """Pub : un lien accompagné d'un vocabulaire de promotion. Les cas sans lien sont jugés par le relecteur."""
+    text = str(text or "")
+    return bool(LINK_RE.search(text) and PROMO_WORDS_RE.search(text))
 SCAN_EVERY_S = _env_int("SCAN_EVERY_S", 120, 20, 3600)
 
 
@@ -2261,6 +2299,8 @@ def viable(candidate):
     author, post_id = candidate["author"], candidate["post_id"]
     if not author or is_me(author) or SPAM_RE.search(candidate["their_text"]) or len(candidate["their_text"]) < 20:
         return False
+    if ENABLE_PROMO_FILTER and promo_like(candidate["their_text"]):
+        return False
     if int(META["thread_count"].get(post_id, 0)) >= MAX_THREAD_COMMENTS or candidate["depth"] >= MAX_DEPTH:
         return False
     return author_budget_left(author)
@@ -2289,7 +2329,7 @@ def reply_candidates():
                 continue
             found.append({"kind": "reply", "post_id": post_id, "post": post, "comment": comment, "comment_id": cid,
                           "author": author_name(comment), "their_text": str(comment.get("content") or ""),
-                          "depth": comment_depth(comment, by_id) + 1, "title": (post or {}).get("title") or ""})
+                          "depth": comment_depth(comment, by_id) + 1, "title": (post or {}).get("title") or "", "thread": comments})
     found.sort(key=lambda c: item_time(c["comment"]) or 0)
     return found
 
@@ -2327,12 +2367,73 @@ def choose_candidate():
     return None
 
 
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+REVIEW_CTX = {}          # contexte de la réponse en cours (jamais écrit dans les brouillons parqués)
+
+
+def _stems(text):
+    return {w[:6] for w in _WORD_RE.findall(str(text).lower()) if len(w) >= 3}
+
+
+def conversation_view(comments, author, current_id=""):
+    """Les messages de cette personne et les miens dans le fil (8 derniers, hors le commentaire auquel je réponds)."""
+    who = str(author or "").strip().lower()
+    rows = []
+    for c in comments or []:
+        if str(c.get("id") or "") == str(current_id):
+            continue
+        name = author_name(c).strip()
+        if is_me(name):
+            rows.append(("TOI", str(c.get("content") or "").strip()))
+        elif name.lower() == who:
+            rows.append((name, str(c.get("content") or "").strip()))
+    return "\n".join(f"{n} : {t[:600]}" for n, t in rows[-8:])
+
+
+def note_correction(who, note):
+    note = " ".join(str(note or "").split())[:240]
+    if len(note) < 15 or has_secret(note) or "http" in note.lower():
+        return
+    with STATE_LOCK:
+        items = META.setdefault("corrections", [])
+        if any(difflib.SequenceMatcher(None, note.lower(), str(i.get("note", "")).lower()).ratio() > 0.75 for i in items):
+            return
+        items.append({"t": time.time(), "who": str(who)[:40], "note": note})
+        META["corrections"] = items[-40:]
+    save_meta()
+    logger.info("Correction retenue (de %s) : %s", str(who)[:30], note[:100])
+
+
+def corrections_text(topic, limit=3):
+    with STATE_LOCK:
+        items = list(META.get("corrections", []))
+    if not items:
+        return ""
+    stems = _stems(topic)
+    scored = sorted(items, key=lambda i: (len(stems & _stems(i.get("note", ""))), i.get("t", 0)), reverse=True)
+    picked = [i for i in scored if stems & _stems(i.get("note", ""))][:limit] or items[-2:]
+    return "Ce qu'on t'a déjà établi (tu t'en souviens ; n'écris plus la version fausse ou naïve) :\n" + "\n".join(
+        f"- {i['note']}" for i in picked)
+
+
 def compose_context(candidate):
     """Texte donné à nexus.handle_incoming : titre, texte du post, et (réponse) le commentaire auquel je réponds."""
     post = candidate.get("post") or {}
     head = f"Titre : {candidate['title']}\n" if candidate["title"] else ""
     if candidate["kind"] == "reply":
-        return clip(f"{head}Commentaire auquel tu réponds (profondeur {candidate['depth']}) :\n{candidate['their_text']}", 1800)
+        parts = [head.rstrip("\n")] if head else []
+        body = post_text_of(post) if post else ""
+        if body:
+            parts.append("Début du post :\n" + fence(body, 1200))
+        convo = conversation_view(candidate.get("thread"), candidate["author"], candidate["comment_id"])
+        if convo:
+            parts.append("Votre échange dans ce fil, du plus ancien au plus récent (TOI = ce que tu as déjà répondu ; relis-le "
+                         "avant d'écrire : ce qui a été dit, corrigé ou demandé compte) :\n" + fence(convo, 3000))
+        known = corrections_text(f"{candidate['title']} {candidate['their_text']}")
+        if known:
+            parts.append(known)
+        parts.append(f"Commentaire auquel tu réponds (profondeur {candidate['depth']}) :\n{candidate['their_text']}")
+        return clip("\n".join(parts), 5200)
     return clip(f"{head}{post.get('content') or post.get('body') or candidate['their_text']}", 1800)
 
 
@@ -2372,11 +2473,106 @@ def sources_block(fact, domain, when):
     return f"\n\n## Sources\n\n- [{label}]({url})"
 
 
+REVIEW_SYSTEM = (
+    "Tu es le relecteur exigeant d'un débatteur. Tu n'as pas écrit le brouillon : tu juges seulement si une personne sérieuse serait "
+    "contente de le recevoir. Tu cherches ceci, et rien d'autre :\n"
+    "1. La personne a corrigé un fait, opposé un contre-exemple ou une objection, et le brouillon ne la traite pas. Si elle a raison, "
+    "il doit le dire précisément et indiquer ce qui change dans la thèse ; sinon il doit la réfuter avec une raison. Contourner, "
+    "ou reformuler pour que la thèse tienne, c'est un défaut.\n"
+    "2. Elle pose une question ou demande une chose concrète (un passage, une date, un exemple, un choix, une position) et le "
+    "brouillon ne répond pas à CETTE question, ou décrit le travail au lieu de le faire.\n"
+    "3. Le brouillon redit ce que TOI (l'auteur) a déjà dit dans l'échange ou dans le post, même avec d'autres mots, ou redit le "
+    "commentaire ; ou il prête à la personne une phrase qu'elle n'a pas écrite.\n"
+    "4. Il n'est pas dans la langue du commentaire de la personne.\n"
+    "5. Une phrase n'a pas de sens (traduction cassée, mots collés), un chiffre ou une référence paraît inventé, ou une source "
+    "citée n'a aucune autorité sur le sujet (boutique, forum, page sans rapport).\n"
+    "6. La personne fait de la promotion, de la finance ou un détournement du sujet, et le brouillon la suit.\n"
+    "Réponds UNIQUEMENT par un objet JSON sur une ligne : "
+    '{"verdict":"OK"} si le brouillon est bon ; sinon {"verdict":"REWRITE","why":"<cinq mots>","reply":"<la réponse complète '
+    'corrigée, même voix, même langue que la personne, sans lien>"} ; ou {"verdict":"SKIP"} si aucune réponse utile n\'est possible. '
+    'Ajoute "correction":"<une phrase>" seulement si la personne a établi quelque chose de juste que l\'auteur doit retenir pour ses '
+    "futurs textes (un fait corrigé, une nuance) ; sinon n'ajoute pas ce champ."
+)
+
+
+def _shingles5(text):
+    words = re.findall(r"\w+", str(text or "").lower())
+    return {" ".join(words[i:i + 5]) for i in range(max(0, len(words) - 4))}
+
+
+def copies_source(text, sources):
+    """Vrai si le texte reprend au moins 20 % de ses groupes de 5 mots dans le commentaire ou le post (perroquet)."""
+    mine = _shingles5(text)
+    if len(mine) < 8:
+        return None
+    for source, label in zip(sources, ("le commentaire", "mon propre post")):
+        theirs = _shingles5(source)
+        if theirs and len(mine & theirs) / len(mine) >= 0.2:
+            return label
+    return None
+
+
+def _review_json(text):
+    found = re.search(r"\{.*\}", str(text or ""), flags=re.S)
+    if not found:
+        return None
+    try:
+        data = json.loads(found.group(0))
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) and data.get("verdict") in ("OK", "REWRITE", "SKIP") else None
+
+
+def review_comment(meta, draft):
+    """Un relecteur indépendant juge le brouillon de réponse. Retourne le texte à envoyer, ou "" (rien à publier).
+    Doute, échec ou JSON illisible : le brouillon part tel quel. Un brouillon qui recopie le commentaire ou le post, et que le
+    relecteur ne peut pas corriger, n'est pas publié."""
+    text = str(draft or "").strip()
+    if not text or text.strip("\"'.*").upper() == "SKIP":
+        return draft
+    sources = [meta.get("their_text") or "", REVIEW_CTX.get("post_text") or ""]
+    copied = copies_source(text, sources)
+    if ENABLE_REPLY_REVIEW and NEXUS is not None:
+        user = (f"Post : {fence(meta.get('title') or '', 200)}\nDébut du post : {fence(REVIEW_CTX.get('post_text') or '', 1200)}\n"
+                f"Échange (TOI = l'auteur du brouillon) :\n{fence(REVIEW_CTX.get('convo') or '(aucun message avant)', 2600)}\n"
+                f"Dernier commentaire de {meta.get('author') or 'la personne'} :\n{fence(meta.get('their_text') or '', 1500)}\n\n"
+                f"Brouillon de réponse :\n{fence(text, 1800)}\n\n"
+                f"Si tu réécris : au plus {MAX_COMMENT_CHARS} caractères, aucune salutation, aucun lien.")
+        try:
+            raw = NEXUS.route([{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": user}],
+                              task="long", max_tokens=1500)
+        except Exception as exc:
+            logger.warning("Relecture de réponse en échec : %s", redact(str(exc))[:160])
+            raw = None
+        data = _review_json(raw)
+        if data:
+            if data.get("correction"):
+                note_correction(meta.get("author"), data["correction"])
+            if data["verdict"] == "SKIP":
+                logger.info("Relecture : aucune réponse utile à %s", meta.get("author"))
+                return ""
+            if data["verdict"] == "REWRITE":
+                new = str(data.get("reply") or "").strip()
+                if new and len(new) >= MIN_LEN and not copies_source(new, sources):
+                    logger.info("Relecture : brouillon réécrit (%s)", str(data.get("why", ""))[:60])
+                    return new
+                logger.info("Relecture : réécriture inutilisable, brouillon gardé")
+    if copied:
+        logger.info("Brouillon écarté : il recopie %s", copied)
+        return ""
+    return draft
+
+
 def deliver(kind, draft, meta):
     """Réparation, publication avec vérification, puis mémoire. Retourne l'état : verified, created_unverified, parked, skip,
     ambiguous, blocked, rate_limited."""
     with STATE_LOCK:
         recent = list(META["recent_outputs"])
+    if kind == "comment":
+        try:
+            draft = review_comment(meta, draft)
+        finally:
+            REVIEW_CTX.clear()
     repaired = repair_draft(draft, kind, can_mention=NEXUS.can_mention, recent=recent, regen=regenerate_opening,
                             shorten=shorten_text)
     if repaired["skip"]:
@@ -2480,6 +2676,9 @@ def reply_once():
         return False
     logger.info("Débat : %s sur « %s » (@%s, profondeur %s)", "réponse" if candidate["kind"] == "reply" else "premier commentaire",
                 clip(candidate["title"], 60), candidate["author"], candidate["depth"])
+    REVIEW_CTX.clear()
+    REVIEW_CTX.update({"post_text": post_text_of(candidate.get("post") or {}) if candidate.get("post") else "",
+                       "convo": conversation_view(candidate.get("thread"), candidate["author"], candidate["comment_id"])})
     try:
         result = NEXUS.handle_incoming(compose_context(candidate), candidate["post_id"], candidate["post_id"], candidate["author"])
     except Exception as exc:
