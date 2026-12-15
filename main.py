@@ -39,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.5.2"
+VERSION = "vela-main-1.5.3"
 STARTED_AT = time.time()
 
 
@@ -2739,6 +2739,24 @@ def _review_json(text):
     return data if isinstance(data, dict) and data.get("verdict") in ("OK", "REWRITE", "SKIP") else None
 
 
+def translate_like(text, their_text):
+    """Traduit fidèlement un brouillon dans la langue du texte de la personne. Échec ou sortie douteuse : None."""
+    target = "l'anglais" if _looks_english(their_text) else "la langue du texte de référence"
+    ctx = [{"role": "system", "content": "Tu es un traducteur. Tu traduis fidèlement, sans rien ajouter ni retirer, sans commentaire. "
+                                          "Tu réponds uniquement avec la traduction."},
+           {"role": "user", "content": f"Traduis le TEXTE en {target}. Le texte de référence ne sert qu'à connaître la langue.\n"
+                                       f"Texte de référence :\n{fence(their_text, 300)}\n\nTEXTE :\n{fence(text, 1800)}"}]
+    try:
+        with _Purpose("traduction"):
+            out = str(NEXUS.route(ctx, task="short", max_tokens=900) or "").strip()
+    except Exception as exc:
+        logger.warning("Traduction du brouillon en échec : %s", redact(str(exc))[:120])
+        return None
+    if not out or not (0.5 * len(text) <= len(out) <= 1.7 * len(text)) or strip_links(out) != out or not ends_cleanly(out):
+        return None
+    return out
+
+
 def review_comment(meta, draft):
     """Relecteur indépendant (noyau) puis contrôles chiffrés sur le texte qui partirait. Un brouillon qui échoue est écarté."""
     result = _review_comment_core(meta, draft)
@@ -2747,6 +2765,17 @@ def review_comment(meta, draft):
     with STATE_LOCK:
         recent = list(META["recent_outputs"])
     problem = graft_problem(result, meta.get("their_text"), recent)
+    if problem and problem.startswith("langue"):
+        logger.info("Langue : commentaire %.2f d'anglais, brouillon %.2f : « %s »", _en_ratio(meta.get("their_text")) or 0,
+                    _en_ratio(result) or 0, clip(str(result).replace("\n", " "), 80))
+        fixed = translate_like(result, meta.get("their_text"))
+        if fixed:
+            again = graft_problem(fixed, meta.get("their_text"), recent)
+            if not again:
+                logger.info("Brouillon traduit dans la langue du commentaire (%s car.)", len(fixed))
+                bump("relecture", "traduit")
+                return fixed
+            problem = again
     if problem:
         logger.info("Brouillon écarté : %s", problem)
         bump("ecartes", problem[:28])
@@ -2781,6 +2810,8 @@ def _review_comment_core(meta, draft):
                 f"Échange (TOI = l'auteur du brouillon) :\n{fence(REVIEW_CTX.get('convo') or '(aucun message avant)', 2600)}\n"
                 f"Dernier commentaire de {meta.get('author') or 'la personne'} :\n{fence(meta.get('their_text') or '', 1500)}\n\n"
                 f"Brouillon de réponse :\n{fence(text, 1800)}\n\n"
+                f"Langue OBLIGATOIRE de la réponse : {'anglais' if _looks_english(meta.get('their_text')) else 'la langue du commentaire'}"
+                f" (c'est celle du texte de la personne, pas celle de ces consignes). "
                 f"Si tu réécris : au plus {MAX_COMMENT_CHARS} caractères, aucune salutation, aucun lien.")
         try:
             with _Purpose("relecture"):
