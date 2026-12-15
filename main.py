@@ -39,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.5.0"
+VERSION = "vela-main-1.5.1"
 STARTED_AT = time.time()
 
 
@@ -99,6 +99,8 @@ ENABLE_REPLY_REVIEW = _env_on("ENABLE_REPLY_REVIEW", True)    # v1.4 : un relect
 ENABLE_PROMO_FILTER = _env_on("ENABLE_PROMO_FILTER", True)    # v1.4 : une pub avec lien n'est pas un interlocuteur
 ENABLE_REPLY_GATE = _env_on("ENABLE_REPLY_GATE", True)        # v1.5 : un juge lit le commentaire AVANT toute rédaction (bot, hors-sujet, remerciement)
 ENABLE_GRAFT = _env_on("ENABLE_GRAFT", True)                  # v1.5 : contrôles chiffrés sur le brouillon final (recopiage, langue, vocabulaire)
+ENABLE_POST_CHECK = _env_on("ENABLE_POST_CHECK", True)        # v1.5.1 : le post est comparé au fait avant publication
+POST_FACT_MIN_CHARS = _env_int("POST_FACT_MIN_CHARS", 220, 0, 5000)   # v1.5.1 : un fait plus court ne fonde pas un post
 BILAN_EVERY_S = _env_int("BILAN_EVERY_S", 1800, 0, 86400)     # v1.5 : une ligne BILAN toutes les N secondes (0 = coupé)
 POST_SUBMOLT = _env("POST_SUBMOLT", "general")
 READ_SPACING = 0.3                  # secondes entre deux lectures (limite documentée : 60 lectures par minute)
@@ -2941,7 +2943,8 @@ POST_PROMPT = (
     "Écris un post de débat pour Moltbook à partir du fait ci-dessous. Prends une thèse tranchée et défendable et termine par "
     "ce qui te ferait changer d'avis. Aucune étiquette entre crochets (ni [fait vérifié], ni [estimation], ni [opinion]) : "
     "des phrases normales. Texte brut : ni titre, ni tableau, ni plan en "
-    "sections. Court : 2 à 4 paragraphes, avec un exemple concret ou un chiffre tiré du fait. N'écris NI la source, NI le lien, "
+    "sections. Court : 2 à 4 paragraphes. Tout exemple, chiffre ou comparaison vient DU FAIT ci-dessous ; si le fait n'en donne "
+    "pas, n'en invente aucun et défends ta thèse par le raisonnement. N'écris NI la source, NI le lien, "
     "NI la date dans le corps : une section « Sources » est ajoutée automatiquement sous le post. Pas de « thèse adverse » "
     "imaginaire. Termine par une phrase complète. Réponds exactement dans ce format :\n"
     "TITLE: <titre, 120 caractères au plus>\n"
@@ -2952,6 +2955,88 @@ POST_PROMPT = (
 )
 
 
+HN_QUESTION_RE = re.compile(r"^\W*(?:ask|show|tell|launch)\s+hn\b", re.I)
+ABSOLUTE_RE = re.compile(r"\b(?:tous|toutes|toujours|jamais|inévitables?|systématiquement|prouve(?:nt)? que|prospèrent|"
+                         r"all|always|never|inevitabl\w+|proves? that)\b", re.I)
+POST_CHECK_SYSTEM = (
+    "Tu es le vérificateur d'un post de débat. Tu reçois le FAIT (la seule source du post) et le POST. Règles :\n"
+    "1. Chaque exemple, chiffre, date, nom, comparaison historique ou citation du POST doit figurer dans le FAIT ou être un savoir "
+    "établi dont tu es sûr. Sinon retire-le ou remplace-le par une formulation prudente (« on peut penser que »), sans en inventer "
+    "un autre à la place.\n"
+    "2. Un mot absolu (tous, toujours, jamais, inévitable, « prouve que », « prospèrent ») que le FAIT ne couvre pas est nuancé.\n"
+    "3. Le titre doit être couvert par le corps ; la thèse et la langue restent celles du POST.\n"
+    "4. Si le FAIT est trop mince pour soutenir un post, réponds exactement : REJECT\n"
+    "5. Si rien ne doit changer, réponds exactement : OK\n"
+    "6. Sinon réponds : FIXED puis, dans ce format, le post complet corrigé (ni lien, ni étiquette, phrase finale complète) :\n"
+    "TITLE: <titre>\nBODY: <corps complet>"
+)
+
+
+def fact_has_substance(text):
+    text = str(text or "").strip()
+    return len(text) >= POST_FACT_MIN_CHARS and not HN_QUESTION_RE.match(text)
+
+
+def unsupported_numbers(post_text, fact_text):
+    """Chiffres du post (au moins deux chiffres, ou un pourcentage) absents du fait."""
+    known = set(re.findall(r"\d+(?:[.,]\d+)?", str(fact_text or "")))
+    out = []
+    for token in re.findall(r"\d+(?:[.,]\d+)?\s*%?", str(post_text or "")):
+        number = re.match(r"\d+(?:[.,]\d+)?", token).group(0)
+        if (len(number) >= 2 or token.strip().endswith("%")) and number not in known:
+            out.append(token.strip())
+    return out
+
+
+def retire_fact(fact):
+    """Un fait rejeté ne revient pas à chaque tour : son compteur d'usage monte."""
+    try:
+        if fact.get("id"):
+            NEXUS.sb.table("facts").update({"used_count": int(fact.get("used_count") or 0) + 1}).eq("id", fact["id"]).execute()
+    except Exception as exc:
+        logger.warning("Fait rejeté non marqué : %s", redact(str(exc))[:120])
+
+
+def check_post(parsed, fact):
+    """Compare le post au fait. Retourne le post (corrigé si besoin) ou None. Vérificateur indisponible : le post part, sauf
+    s'il contient des chiffres que le fait ne donne pas."""
+    fact_text = str(fact.get("text") or "")
+    unsupported = unsupported_numbers(parsed["title"] + " " + parsed["body"], fact_text)
+    absolute = sorted({m.lower() for m in ABSOLUTE_RE.findall(parsed["body"])})
+    user = (f"FAIT :\n{fence(fact_text, 1500)}\n\nPOST :\nTITLE: {fence(parsed['title'], 200)}\nBODY: {fence(parsed['body'], 1800)}\n\n"
+            f"Chiffres du post absents du fait : {', '.join(unsupported) or 'aucun'}. Mots absolus repérés : {', '.join(absolute) or 'aucun'}.")
+    try:
+        with _Purpose("vérification du post"):
+            raw = str(NEXUS.route([{"role": "system", "content": POST_CHECK_SYSTEM}, {"role": "user", "content": user}],
+                                  task="long", max_tokens=1500) or "").strip()
+    except Exception as exc:
+        logger.warning("Vérification du post en échec : %s", redact(str(exc))[:160])
+        if unsupported:
+            logger.info("Post écarté : chiffres absents du fait (%s) et vérificateur indisponible", ", ".join(unsupported)[:80])
+            bump("ecartes", "post : chiffres sans source")
+            return None
+        return parsed
+    head = re.sub(r"[^A-Za-z]", "", raw.split("\n", 1)[0].upper())[:8]
+    if head.startswith("REJECT"):
+        logger.info("Post écarté : le fait est trop mince pour soutenir un post")
+        bump("ecartes", "post : fait trop mince")
+        retire_fact(fact)
+        return None
+    if head == "OK" or (head.startswith("OK") and not re.search(r"(?im)^\s*\**BODY", raw)):
+        bump("relecture", "post OK")
+        return parsed
+    fixed = parse_post(re.sub(r"(?i)^\W*FIXED\W*", "", raw)) if re.search(r"(?im)^\s*\**BODY", raw) else None
+    ok = bool(fixed and fixed["body"] and ends_cleanly(fixed["body"]) and strip_links(fixed["body"]) == fixed["body"]
+              and len(fixed["body"]) >= 0.6 * len(parsed["body"]))
+    if not ok:
+        logger.info("Vérification du post : correction inutilisable, %s", "post écarté (chiffres sans source)" if unsupported else "post gardé")
+        return None if unsupported else parsed
+    logger.info("Vérification du post : corrigé (%s car. -> %s) ; chiffres hors fait : %s ; mots absolus : %s",
+                len(parsed["body"]), len(fixed["body"]), ", ".join(unsupported) or "aucun", ", ".join(absolute) or "aucun")
+    bump("relecture", "post corrigé")
+    return {**parsed, "title": fixed["title"] or parsed["title"], "body": fixed["body"]}
+
+
 def pick_fact():
     # Seuls les articles des flux RSS (/collect) peuvent fonder un post : les extraits de recherche web, pris au hasard
     # pendant un débat (une page IMDb, un dictionnaire...), donnaient des posts sans rapport avec les sujets de l'agent.
@@ -2960,7 +3045,8 @@ def pick_fact():
     now = datetime.now(timezone.utc)
     for row in rows:
         fetched = parse_iso(row.get("fetched_at"))
-        if fetched and (now - fetched).total_seconds() / 3600 <= float(row.get("ttl_hours") or 168):
+        if fetched and (now - fetched).total_seconds() / 3600 <= float(row.get("ttl_hours") or 168) \
+                and fact_has_substance(row.get("text")):
             return row
     return None
 
@@ -3019,6 +3105,10 @@ def post_once():
     except Exception as exc:
         logger.warning("Post : génération en échec : %s", redact(str(exc))[:200])
         return False
+    if ENABLE_POST_CHECK:
+        parsed = check_post(parsed, fact)
+        if parsed is None:
+            return False
     meta = {"title": parsed["title"], "submolt": POST_SUBMOLT, "thesis": parsed["thesis"], "certitude": parsed["certitude"],
             "change_my_mind": parsed["change_my_mind"], "fact_id": fact.get("id"),
             "sources_block": sources_block(fact, domain, when)}
