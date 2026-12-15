@@ -39,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.5.1"
+VERSION = "vela-main-1.5.2"
 STARTED_AT = time.time()
 
 
@@ -2250,6 +2250,18 @@ def _looks_english(text):
     return len(words) >= 5 and sum(1 for w in words if w in _EN_STOP) / len(words) >= 0.15
 
 
+def _en_ratio(text):
+    words = re.findall(r"[a-z']+", str(text or "").lower())
+    return (sum(1 for w in words if w in _EN_STOP) / len(words)) if len(words) >= 5 else None
+
+
+def _lang_clash(a_text, b_text):
+    a, b = _en_ratio(a_text), _en_ratio(b_text)
+    if a is None or b is None:
+        return False
+    return (a >= 0.22 and b < 0.08) or (a < 0.08 and b >= 0.22)
+
+
 def _trigrams(text):
     words = re.findall(r"[^\W\d_]{3,}", str(text or "").lower())
     return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
@@ -2277,7 +2289,7 @@ def graft_problem(text, their_text, recent):
     r_words = set(re.findall(r"[^\W\d_]{4,}", text.lower()))
     if len(text.split()) >= 12 and len(c_words) >= 6 and not re.search(r"\d", text) and len(r_words - c_words) < 3:
         return "n'apporte aucun mot neuf"
-    if len(their.split()) >= 6 and len(text.split()) >= 15 and _looks_english(their) != _looks_english(text):
+    if len(their.split()) >= 6 and len(text.split()) >= 15 and _lang_clash(their, text):
         return "langue différente de celle du commentaire"
     return None
 
@@ -2605,6 +2617,14 @@ def corrections_text(topic, limit=3):
         f"- {i['note']}" for i in picked)
 
 
+def language_line(text):
+    """Une ligne en tête du contexte : répondre dans la langue du texte. nexus.py n'a pas de consigne de langue ; sans elle un
+    brouillon de secours (Groq) sort en français pour un commentaire en anglais."""
+    if _looks_english(text):
+        return "Consigne de langue : le texte ci-dessous est en anglais ; réponds en anglais.\n"
+    return "Consigne de langue : réponds dans la langue du texte ci-dessous.\n"
+
+
 def compose_context(candidate):
     """Texte donné à nexus.handle_incoming : titre, texte du post, et (réponse) le commentaire auquel je réponds."""
     post = candidate.get("post") or {}
@@ -2622,8 +2642,9 @@ def compose_context(candidate):
         if known:
             parts.append(known)
         parts.append(f"Commentaire auquel tu réponds (profondeur {candidate['depth']}) :\n{candidate['their_text']}")
-        return clip("\n".join(parts), 5200)
-    return clip(f"{head}{post.get('content') or post.get('body') or candidate['their_text']}", 1800)
+        return language_line(candidate["their_text"]) + clip("\n".join(parts), 5200)
+    text = post.get('content') or post.get('body') or candidate['their_text']
+    return language_line(text) + clip(f"{head}{text}", 1800)
 
 
 # ======================================================================================================================
@@ -2729,6 +2750,19 @@ def review_comment(meta, draft):
     if problem:
         logger.info("Brouillon écarté : %s", problem)
         bump("ecartes", problem[:28])
+        cid = str(meta.get("comment_id") or "")
+        if cid:
+            with STATE_LOCK:
+                tries = META.setdefault("graft_tries", {})
+                tries[cid] = int(tries.get(cid, 0)) + 1
+                if len(tries) > 200:
+                    for old in list(tries)[:100]:
+                        tries.pop(old, None)
+                if tries[cid] >= 2:
+                    META["answered"] = (META["answered"] + [cid])[-500:]
+                    tries.pop(cid, None)
+                    logger.info("Commentaire classé : deux brouillons écartés, on n'y revient pas")
+            save_meta()
         return ""
     return result
 
@@ -2972,8 +3006,20 @@ POST_CHECK_SYSTEM = (
 )
 
 
+HN_NOISE_RE = re.compile(r"(?i)(?<!\w)(?:article url|comments url|points|# comments)\s*:?\s*\d*")
+
+
+def clean_fact_text(text):
+    import html as _html
+    text = re.sub(r"<[^>]+>", " ", str(text or ""))
+    text = _html.unescape(text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = HN_NOISE_RE.sub(" ", text)
+    return re.sub(r"[ \t]+", " ", re.sub(r"\s*\n\s*", "\n", text)).strip()
+
+
 def fact_has_substance(text):
-    text = str(text or "").strip()
+    text = clean_fact_text(text)
     return len(text) >= POST_FACT_MIN_CHARS and not HN_QUESTION_RE.match(text)
 
 
@@ -3047,6 +3093,7 @@ def pick_fact():
         fetched = parse_iso(row.get("fetched_at"))
         if fetched and (now - fetched).total_seconds() / 3600 <= float(row.get("ttl_hours") or 168) \
                 and fact_has_substance(row.get("text")):
+            row["text"] = clean_fact_text(row.get("text"))
             return row
     return None
 
