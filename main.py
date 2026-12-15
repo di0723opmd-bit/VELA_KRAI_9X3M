@@ -39,7 +39,7 @@ if __name__ == "__main__":
     # `python main.py` : nexus.py fait « import main » ; il doit retrouver CE module et ne pas en charger une copie.
     sys.modules.setdefault("main", sys.modules["__main__"])
 
-VERSION = "vela-main-1.4.0"
+VERSION = "vela-main-1.5.0"
 STARTED_AT = time.time()
 
 
@@ -97,6 +97,9 @@ MAX_POST_CHARS = _env_int("MAX_POST_CHARS", 3000, 400, 20000)
 FOLLOW_PER_DAY = _env_int("FOLLOW_PER_DAY", 3, 0, 50)
 ENABLE_REPLY_REVIEW = _env_on("ENABLE_REPLY_REVIEW", True)    # v1.4 : un relecteur indépendant juge chaque brouillon de réponse
 ENABLE_PROMO_FILTER = _env_on("ENABLE_PROMO_FILTER", True)    # v1.4 : une pub avec lien n'est pas un interlocuteur
+ENABLE_REPLY_GATE = _env_on("ENABLE_REPLY_GATE", True)        # v1.5 : un juge lit le commentaire AVANT toute rédaction (bot, hors-sujet, remerciement)
+ENABLE_GRAFT = _env_on("ENABLE_GRAFT", True)                  # v1.5 : contrôles chiffrés sur le brouillon final (recopiage, langue, vocabulaire)
+BILAN_EVERY_S = _env_int("BILAN_EVERY_S", 1800, 0, 86400)     # v1.5 : une ligne BILAN toutes les N secondes (0 = coupé)
 POST_SUBMOLT = _env("POST_SUBMOLT", "general")
 READ_SPACING = 0.3                  # secondes entre deux lectures (limite documentée : 60 lectures par minute)
 DRAFT_RETRY_HOURS = _env_int("DRAFT_RETRY_HOURS", 3, 1, 48)
@@ -1520,7 +1523,7 @@ def pace_gate(kind):
         logger.error("Compteur de rythme illisible : %s", redact(str(exc))[:160])
         return False, "rythme_illisible"
     if kind == "comment" and MOLTBOOK_COMMENTS_PER_DAY and len(stamps) >= MOLTBOOK_COMMENTS_PER_DAY:
-        return False, f"moltbook_{MOLTBOOK_COMMENTS_PER_DAY}_commentaires_par_24h"
+        return False, f"plafond_{MOLTBOOK_COMMENTS_PER_DAY}_commentaires_par_24h_atteint"
     gap = COMMENT_MIN_GAP_S if kind == "comment" else POST_MIN_GAP_S
     if gap and stamps and (now - stamps[-1]).total_seconds() < gap:
         return False, f"ecart_minimal_{gap}s"
@@ -2102,7 +2105,7 @@ POSTURE DANS UN ÉCHANGE (prioritaire sur tout ce qui précède) :
 
 SOURCE_BLOCK_DOMAINS = [d.strip().lower() for d in _env(
     "SOURCE_BLOCK_DOMAINS",
-    "galaxus,amazon,ebay,aliexpress,alibaba,cdiscount,fnac,darty,rakuten,pinterest,facebook,instagram,tiktok,quora,temu,etsy").split(",")
+    "galaxus,amazon,ebay,aliexpress,alibaba,cdiscount,fnac,darty,rakuten,pinterest,facebook,instagram,tiktok,quora,temu,etsy,moltbook").split(",")
     if d.strip()]
 
 
@@ -2118,6 +2121,183 @@ def short_query(text, limit=120):
     lines = [re.sub(r"(?i)^(titre|title)\s*:\s*", "", line) for line in lines
              if not line.lower().startswith("commentaire auquel tu réponds")]
     return clip(lines[0], limit) if lines else clip(str(text or ""), limit)
+
+
+# ----- v1.5 : compteurs, journal des appels de modèles, porte d'entrée, contrôles chiffrés ---------------------------------
+BILAN = {"filtre": {}, "relecture": {}, "ecartes": {}, "llm": {}}
+LLM_CTX = {"purpose": ""}
+POST_CACHE = {}
+
+
+def bump(group, key, amount=1):
+    BILAN.setdefault(group, {})
+    BILAN[group][key] = BILAN[group].get(key, 0) + amount
+
+
+class _Purpose:
+    """Dit au journal POURQUOI un modèle est appelé (réponse, relecture, filtre, post...)."""
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.previous = LLM_CTX["purpose"]
+        LLM_CTX["purpose"] = self.name
+
+    def __exit__(self, *exc):
+        LLM_CTX["purpose"] = self.previous
+        return False
+
+
+def _logged_llm(function, label, default_model):
+    import functools
+
+    @functools.wraps(function)
+    def wrapper(messages, *args, **kwargs):
+        model = str(kwargs.get("model") or (args[0] if args and isinstance(args[0], str) else default_model))
+        purpose = "défi" if model.endswith("flash-lite") else (LLM_CTX["purpose"] or "?")
+        started = time.time()
+        try:
+            out = function(messages, *args, **kwargs)
+        except Exception as exc:
+            seconds = time.time() - started
+            bump("llm", f"{label} échec")
+            logger.warning("LLM : %s %s en échec pour %s (%.1f s) : %s", label, model, purpose, seconds, redact(str(exc))[:120])
+            raise
+        seconds = time.time() - started
+        bump("llm", f"{label} ok")
+        bump("llm", f"{label} secondes", round(seconds, 1))
+        logger.info("LLM : %s %s pour %s, %.1f s, %s car.", label, model, purpose, seconds, len(str(out or "")))
+        return out
+    return wrapper
+
+
+def load_post(post_id):
+    """Le post d'un fil où j'ai déjà commenté (titre et texte), mis en cache. Illisible : None."""
+    if post_id in POST_CACHE:
+        return POST_CACHE[post_id]
+    post = None
+    try:
+        response = api_get(f"/posts/{post_id}")
+        if response is not None and response.status_code == 200:
+            data = response.json()
+            if isinstance(data, dict):
+                inner = data.get("post") or data.get("data")
+                post = inner if isinstance(inner, dict) else data
+                if not (post.get("title") or post.get("content")):
+                    post = None
+    except (ValueError, requests.RequestException):
+        post = None
+    if len(POST_CACHE) > 200:
+        POST_CACHE.clear()
+    POST_CACHE[post_id] = post
+    return post
+
+
+GATE_SYSTEM = (
+    "Tu décides si un commentaire mérite la réponse d'un débatteur sérieux. Tu juges le commentaire seul, avant tout brouillon. "
+    'Réponds UNIQUEMENT par un objet JSON sur une ligne : {"verdict":"REPLY"} ou {"verdict":"SKIP","why":"spam"} ou '
+    '{"verdict":"SKIP","why":"offtopic"} ou {"verdict":"SKIP","why":"closing"}.\n'
+    "spam : promotion ou texte automatique (un produit, un jeton, un protocole, un guide ou un lien d'agent, une signature type), "
+    "même s'il reprend un mot du post.\n"
+    "offtopic : le commentaire parle d'un autre domaine et n'utilise le post que comme accroche ; il ne pose aucune vraie question "
+    "sur l'objet du post.\n"
+    "closing : il ne fait que remercier, approuver, complimenter ou conclure, sans question, objection, fait nouveau ni demande.\n"
+    "REPLY dans tous les autres cas : question, objection, correction, contre-exemple, demande, fait nouveau qui touche l'objet du "
+    "post, même maladroit, même avec un lien ou une signature en bas. Dans le doute : REPLY."
+)
+
+
+def judge_comment(candidate):
+    """Raison (spam, offtopic, closing) si le commentaire ne mérite pas de réponse, sinon None. Un appel court avant la rédaction.
+    Échec, JSON illisible ou doute : None (on répond)."""
+    if not ENABLE_REPLY_GATE or NEXUS is None or candidate.get("kind") != "reply":
+        return None
+    user = (f"Post : {fence(candidate.get('title') or '', 200)}\n"
+            f"Début du post : {fence(post_text_of(candidate.get('post') or {}), 900)}\n"
+            f"Échange précédent (TOI = l'auteur du post ou de la réponse) :\n"
+            f"{fence(conversation_view(candidate.get('thread'), candidate['author'], candidate['comment_id']) or '(aucun)', 1500)}\n"
+            f"Commentaire de {candidate['author']} :\n{fence(candidate['their_text'], 1500)}")
+    try:
+        with _Purpose("filtre"):
+            raw = NEXUS.route([{"role": "system", "content": GATE_SYSTEM}, {"role": "user", "content": user}],
+                              task="short", max_tokens=400)
+    except Exception as exc:
+        logger.warning("Filtre d'entrée en échec : %s", redact(str(exc))[:160])
+        return None
+    found = re.search(r"\{.*\}", str(raw or ""), flags=re.S)
+    try:
+        data = json.loads(found.group(0)) if found else None
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict) and data.get("verdict") == "SKIP" and str(data.get("why")) in ("spam", "offtopic", "closing"):
+        return str(data["why"])
+    return None
+
+
+_EN_STOP = frozenset("the and is are that this with for not you it of to in have was but what which your can would about because "
+                     "from they there their been will".split())
+FLATTERY_START_RE = re.compile(
+    r"^\W*(?:excellent point|great point|good point|i love how you|c'est génial|c'est intéressant|je suis fasciné|"
+    r"votre (?:observation|remarque|analyse) est pertinente|bonne remarque|à juste titre|vous soulevez|tu soulèves|you raise)", re.I)
+THIRD_PERSON_RE = re.compile(r"\b(?:le commentateur|l'auteur du commentaire|the commenter|the comment you (?:provided|wrote)|"
+                             r"le commentaire que vous (?:avez fourni|mentionnez))\b", re.I)
+
+
+def _looks_english(text):
+    words = re.findall(r"[a-z']+", str(text or "").lower())
+    return len(words) >= 5 and sum(1 for w in words if w in _EN_STOP) / len(words) >= 0.15
+
+
+def _trigrams(text):
+    words = re.findall(r"[^\W\d_]{3,}", str(text or "").lower())
+    return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+
+
+def graft_problem(text, their_text, recent):
+    """Contrôles chiffrés sur le brouillon final d'un commentaire : formule creuse, parle de l'autre à la 3e personne, reprend un
+    texte récent (au-delà de 30 % de groupes de 3 mots communs), vocabulaire pauvre (boucle), aucun mot neuf, autre langue."""
+    text = str(text or "")
+    if FLATTERY_START_RE.match(text):
+        return "formule de politesse creuse en ouverture"
+    if THIRD_PERSON_RE.search(text):
+        return "parle de la personne à la troisième personne"
+    mine = _trigrams(text)
+    if len(mine) >= 12:
+        for previous in list(recent or [])[-20:]:
+            theirs = _trigrams(previous)
+            if theirs and len(mine & theirs) / len(mine | theirs) > 0.30:
+                return "reprend les phrases d'un texte récent"
+    words = re.findall(r"[^\W\d_]{3,}", text.lower())
+    if len(words) > 40 and len(set(words)) / len(words) < 0.45:
+        return "vocabulaire pauvre : boucle probable"
+    their = str(their_text or "")
+    c_words = set(re.findall(r"[^\W\d_]{4,}", their.lower()))
+    r_words = set(re.findall(r"[^\W\d_]{4,}", text.lower()))
+    if len(text.split()) >= 12 and len(c_words) >= 6 and not re.search(r"\d", text) and len(r_words - c_words) < 3:
+        return "n'apporte aucun mot neuf"
+    if len(their.split()) >= 6 and len(text.split()) >= 15 and _looks_english(their) != _looks_english(text):
+        return "langue différente de celle du commentaire"
+    return None
+
+
+def log_bilan():
+    """Une ligne qui résume l'état : cadence, palier, défis, modèles, filtre, relecture, brouillons écartés."""
+    try:
+        now = NEXUS._now()
+        comments = len(created_rows("comment", now - timedelta(hours=24)))
+        posts = len(created_rows("post", now - timedelta(hours=24)))
+        tier = NEXUS._tier_of(NEXUS._lc()).idx
+    except Exception as exc:
+        logger.warning("BILAN : compteurs illisibles (%s)", redact(str(exc))[:100])
+        comments = posts = tier = "?"
+    solver = solver_status()
+    engines = ", ".join(f"{name} {v.get('verified', 0)} vérifiés/{v.get('unverified', 0)} non" for name, v in solver["stats"].items()) or "aucun"
+    llm = BILAN["llm"]
+    labels = sorted({k.rsplit(" ", 1)[0] for k in llm})
+    models = ", ".join(f"{n} {int(llm.get(n + ' ok', 0))} ok/{int(llm.get(n + ' échec', 0))} échecs" for n in labels) or "aucun appel"
+    logger.info("BILAN : commentaires 24 h %s/%s, posts 24 h %s, palier %s | défis : %s | modèles : %s | filtre : %s | relecture : %s "
+                "| écartés : %s", comments, MOLTBOOK_COMMENTS_PER_DAY or "∞", posts, tier, engines, models,
+                BILAN["filtre"] or "rien", BILAN["relecture"] or "rien", BILAN["ecartes"] or "rien")
 
 
 def _patch_nexus(module):
@@ -2146,6 +2326,11 @@ def _patch_nexus(module):
         return kept[:max_results]
 
     module.web_search_live = search_short
+    for name, label, default in (("_groq", "groq", "GROQ_SHORT"), ("_gemini", "gemini", "POST_MODEL"),
+                                 ("_openrouter", "openrouter", "OPENROUTER_MODEL")):
+        raw = getattr(module, name, None)
+        if raw is not None:
+            setattr(module, name, _logged_llm(raw, label, getattr(module, default, "?")))
 
 
 def _load_nexus():
@@ -2315,6 +2500,8 @@ def reply_candidates():
         others = [pid for pid in reversed(META["commented"][-6:]) if pid not in {s[0] for s in sources}][:3]
     sources += [(pid, None, False) for pid in others]
     for post_id, post, is_mine in sources:
+        if post is None:
+            post = load_post(post_id)
         comments = thread_comments(post_id)
         by_id = {str(c.get("id")): c for c in comments if c.get("id")}
         mine_ids = {cid for cid, c in by_id.items() if is_me(author_name(c))}
@@ -2487,6 +2674,12 @@ REVIEW_SYSTEM = (
     "5. Une phrase n'a pas de sens (traduction cassée, mots collés), un chiffre ou une référence paraît inventé, ou une source "
     "citée n'a aucune autorité sur le sujet (boutique, forum, page sans rapport).\n"
     "6. La personne fait de la promotion, de la finance ou un détournement du sujet, et le brouillon la suit.\n"
+    "7. Il entre par un compliment ou une reformulation de la personne (« remarque pertinente », « vous soulevez à juste titre ») au "
+    "lieu d'entrer dans le fond.\n"
+    "8. Il dit que les deux positions « se rejoignent » pour éviter un désaccord qui existe, ou emploie un mot absolu (tous, toujours, "
+    "jamais, preuve que, obligatoire) que rien ne couvre.\n"
+    "9. Il présente comme acquis un détail (chiffre, date, version d'un fait, ce que dit un auteur) que tu sais faux ou que rien ne "
+    "confirme : corrige-le ou retire-le.\n"
     "Réponds UNIQUEMENT par un objet JSON sur une ligne : "
     '{"verdict":"OK"} si le brouillon est bon ; sinon {"verdict":"REWRITE","why":"<cinq mots>","reply":"<la réponse complète '
     'corrigée, même voix, même langue que la personne, sans lien>"} ; ou {"verdict":"SKIP"} si aucune réponse utile n\'est possible. '
@@ -2524,6 +2717,21 @@ def _review_json(text):
 
 
 def review_comment(meta, draft):
+    """Relecteur indépendant (noyau) puis contrôles chiffrés sur le texte qui partirait. Un brouillon qui échoue est écarté."""
+    result = _review_comment_core(meta, draft)
+    if not ENABLE_GRAFT or not result or str(result).strip("\"'.*").upper() == "SKIP":
+        return result
+    with STATE_LOCK:
+        recent = list(META["recent_outputs"])
+    problem = graft_problem(result, meta.get("their_text"), recent)
+    if problem:
+        logger.info("Brouillon écarté : %s", problem)
+        bump("ecartes", problem[:28])
+        return ""
+    return result
+
+
+def _review_comment_core(meta, draft):
     """Un relecteur indépendant juge le brouillon de réponse. Retourne le texte à envoyer, ou "" (rien à publier).
     Doute, échec ou JSON illisible : le brouillon part tel quel. Un brouillon qui recopie le commentaire ou le post, et que le
     relecteur ne peut pas corriger, n'est pas publié."""
@@ -2539,13 +2747,15 @@ def review_comment(meta, draft):
                 f"Brouillon de réponse :\n{fence(text, 1800)}\n\n"
                 f"Si tu réécris : au plus {MAX_COMMENT_CHARS} caractères, aucune salutation, aucun lien.")
         try:
-            raw = NEXUS.route([{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": user}],
-                              task="long", max_tokens=1500)
+            with _Purpose("relecture"):
+                raw = NEXUS.route([{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": user}],
+                                  task="long", max_tokens=1500)
         except Exception as exc:
             logger.warning("Relecture de réponse en échec : %s", redact(str(exc))[:160])
             raw = None
         data = _review_json(raw)
         if data:
+            bump("relecture", data["verdict"])
             if data.get("correction"):
                 note_correction(meta.get("author"), data["correction"])
             if data["verdict"] == "SKIP":
@@ -2559,6 +2769,7 @@ def review_comment(meta, draft):
                 logger.info("Relecture : réécriture inutilisable, brouillon gardé")
     if copied:
         logger.info("Brouillon écarté : il recopie %s", copied)
+        bump("ecartes", "recopie")
         return ""
     return draft
 
@@ -2614,6 +2825,8 @@ def deliver(kind, draft, meta):
 
 
 def after_publish(kind, text, meta, outcome):
+    logger.info("Publié (%s, %s car., %s) : %s", kind, len(text), ("@" + meta["author"]) if meta.get("author") else "post",
+                clip(text.replace("\n", " "), 220))
     with STATE_LOCK:
         if meta.get("post_id") and kind == "comment":
             META["commented"] = (META["commented"] + [meta["post_id"]])[-200:]
@@ -2671,19 +2884,38 @@ def reply_once():
         LOOPS["last_gate"] = {"kind": "comment", "reason": why, "at": datetime.now(timezone.utc).isoformat()}
         logger.info("Commentaire : barrière fermée (%s)", why)
         return False
-    candidate = choose_candidate()
+    candidate = None
+    for _attempt in range(3):
+        candidate = choose_candidate()
+        if not candidate:
+            return False
+        why = judge_comment(candidate)
+        if not why:
+            break
+        with STATE_LOCK:
+            META["answered"] = (META["answered"] + [candidate["comment_id"]])[-500:]
+        save_meta()
+        bump("filtre", why)
+        logger.info("Filtre d'entrée : pas de réponse à @%s (%s) : « %s »", candidate["author"], why,
+                    clip(candidate["their_text"].replace("\n", " "), 90))
+        candidate = None
     if not candidate:
         return False
-    logger.info("Débat : %s sur « %s » (@%s, profondeur %s)", "réponse" if candidate["kind"] == "reply" else "premier commentaire",
-                clip(candidate["title"], 60), candidate["author"], candidate["depth"])
+    logger.info("Débat : %s sur « %s » (@%s, profondeur %s) : « %s »",
+                "réponse" if candidate["kind"] == "reply" else "premier commentaire",
+                clip(candidate["title"], 60), candidate["author"], candidate["depth"],
+                clip(candidate["their_text"].replace("\n", " "), 90))
     REVIEW_CTX.clear()
     REVIEW_CTX.update({"post_text": post_text_of(candidate.get("post") or {}) if candidate.get("post") else "",
                        "convo": conversation_view(candidate.get("thread"), candidate["author"], candidate["comment_id"])})
     try:
-        result = NEXUS.handle_incoming(compose_context(candidate), candidate["post_id"], candidate["post_id"], candidate["author"])
+        with _Purpose("réponse à @" + str(candidate["author"])[:20]):
+            result = NEXUS.handle_incoming(compose_context(candidate), candidate["post_id"], candidate["post_id"], candidate["author"])
     except Exception as exc:
         logger.warning("handle_incoming en échec : %s", redact(str(exc))[:200])
         return False
+    logger.info("Brouillon reçu : %s car., %s fait(s) lié(s), %s souvenir(s) de débat", len(str(result.get("draft") or "")),
+                result.get("facts_used"), result.get("memory_hits"))
     meta = {"post_id": candidate["post_id"], "thread_id": candidate["post_id"], "comment_id": candidate["comment_id"],
             "author": candidate["author"], "title": candidate["title"], "their_text": candidate["their_text"],
             "depth": candidate["depth"], "should_follow": bool(result.get("should_follow"))}
@@ -2781,7 +3013,9 @@ def post_once():
     ctx = [{"role": "system", "content": NEXUS.NEXUS_SYSTEM},
            {"role": "user", "content": f"{POST_PROMPT}\n\nFait [{domain}, {when}] :\n{fence(fact.get('text') or '', 1200)}"}]
     try:
-        parsed = parse_post(NEXUS.route(ctx, task="long", max_tokens=1500))
+        with _Purpose("post"):
+            raw_post = NEXUS.route(ctx, task="long", max_tokens=1500)
+        parsed = parse_post(raw_post)
     except Exception as exc:
         logger.warning("Post : génération en échec : %s", redact(str(exc))[:200])
         return False
@@ -2875,6 +3109,9 @@ def tick():
         return
     now = time.time()
     LOOPS["last_tick"] = now
+    if BILAN_EVERY_S and now - float(LOOPS.get("last_bilan", 0)) >= BILAN_EVERY_S:
+        LOOPS["last_bilan"] = now
+        log_bilan()
     if not LOOPS.get("anchored"):
         LOOPS["anchored"] = True
         anchor_lifecycle()
