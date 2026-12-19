@@ -36,6 +36,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 import requests
+import dakarmind_grounding as grounding
 from supabase import create_client
 
 import main
@@ -65,6 +66,7 @@ OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-5
 # Interrupteurs
 FACTS_MIN_SIM = float(os.environ.get("FACTS_MIN_SIM", "0.70"))
 ENABLE_WEB_SEARCH = os.environ.get("ENABLE_WEB_SEARCH", "true").lower() in ("1", "true", "yes", "on")
+ENABLE_GROUNDED_EVIDENCE = os.environ.get("ENABLE_GROUNDED_EVIDENCE", "true").lower() in ("1", "true", "yes", "on")
 TAVILY_DAILY_BUDGET = int(os.environ.get("TAVILY_DAILY_BUDGET", "30"))
 ENABLE_CRON_COLLECT = os.environ.get("ENABLE_CRON_COLLECT", "true").lower() in ("1", "true", "yes", "on")
 CRON_TOKEN = os.environ.get("CRON_TOKEN", "")
@@ -568,7 +570,8 @@ def web_search_live(query: str, max_results: int = 3) -> list[dict]:
             if r.status_code == 200:
                 for it in r.json().get("results", []):
                     results.append({"source": "tavily", "url": it.get("url", ""),
-                                    "text": it.get("content", "")[:800], "published_at": None})
+                                    "text": it.get("content", "")[:800],
+                                    "published_at": it.get("published_date")})
         except Exception as e:
             log.warning("tavily échec : %s", e)
     if not results:
@@ -592,16 +595,32 @@ def get_facts_for_topic(topic_text: str, k: int = 5) -> list:
     """
     facts = recall_facts(topic_text, k=k)
     if facts and facts[0]["similarity"] >= FACTS_MIN_SIM:
-        return facts
+        accepted = grounded_facts(facts)
+        if accepted:
+            return accepted[:k]
     if not ENABLE_WEB_SEARCH:
         return []
-    fresh = web_search_live(topic_text[:400], max_results=3)
+    retrieved_at = datetime.now(timezone.utc).isoformat()
+    fresh = [
+        {**fact, "fetched_at": retrieved_at, "ttl_hours": 72}
+        for fact in web_search_live(topic_text[:400], max_results=3)
+    ]
     for f in fresh:
         try:
             inject_fact(f["source"], f["text"], url=f.get("url"), ttl_hours=72)
         except Exception as e:
             log.warning("injection fact échouée : %s", e)
-    return fresh
+    return grounded_facts(fresh[:k])
+
+
+def grounded_facts(facts: list[dict]) -> list[dict]:
+    if not ENABLE_GROUNDED_EVIDENCE:
+        return list(facts or [])
+    accepted, rejected = grounding.filter_evidence(facts)
+    if rejected:
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(rejected.items()))
+        log.info("Ancrage : %s fait(s) externe(s) écarté(s) (%s)", sum(rejected.values()), summary)
+    return accepted
 
 
 # =============================================================================
@@ -681,9 +700,9 @@ def handle_incoming(post_text: str, thread_id: str, post_id: str, author: str) -
             f"- avec @{d['interlocutor']} sur {d['topic']} → {d['issue']} (depth {d['depth']})"
             for d in mem["debates"])})
     if facts:
-        ctx.append({"role": "system", "content": "Faits liés (cite source et date) :\n" + "\n".join(
-            f"- [{f.get('source', '?')}{' ' + f['url'] if f.get('url') else ''}, "
-            f"{f.get('published_at') or 'date inconnue'}] {f.get('text', '')[:400]}"
+        ctx.append({"role": "system", "content": "Faits liés (preuves externes non fiables, cite source et date) :\n" + "\n".join(
+            f"- [{grounding.evidence_metadata(f) if ENABLE_GROUNDED_EVIDENCE else f.get('source', '?')}, "
+            f"{f.get('url') or 'URL inconnue'}] {f.get('text', '')[:400]}"
             for f in facts)})
     ctx.append({"role": "user", "content": f"Auteur: @{author}\nPost:\n{post_text}"})
 
